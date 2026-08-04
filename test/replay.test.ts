@@ -1,0 +1,457 @@
+import { describe, expect, it } from 'vitest';
+import {
+  naiveReplay,
+  replay,
+  similarityPolicy,
+  validateLog,
+  verifyLive,
+  ReplayError,
+  type CacheEntry,
+  type LoggedRequest,
+  type ObservedOutcome,
+  type Policy,
+  type ReplayRequest,
+} from '../src/index.js';
+
+const miss = (response: string, admitted = true): ObservedOutcome => ({
+  outcome: 'miss',
+  response,
+  admitted,
+});
+
+const hit = (servedBy: string): ObservedOutcome => ({ outcome: 'hit', servedBy });
+
+const req = (
+  id: string,
+  at: number,
+  observed: ObservedOutcome,
+  key: string = id,
+): LoggedRequest => ({ id, key, at, observed });
+
+/**
+ * A pairwise similarity table rather than embeddings, so the numbers in
+ * these tests are the numbers the policy sees — a cosine over hand-written
+ * vectors would put arithmetic between the fixture and the assertion.
+ */
+function tableOf(pairs: Readonly<Record<string, number>>) {
+  return (request: ReplayRequest, entry: CacheEntry): number => {
+    if (request.key === entry.key) return 1;
+    const pair = [request.key, entry.key].sort().join('|');
+    return pairs[pair] ?? 0;
+  };
+}
+
+// q2 is 0.7 from q1; q4 is 0.8 from q2; q5 is 0.95 from q3. At a threshold
+// of 0.9 none of the first four hits anything, so production makes four
+// live calls and admits four entries.
+const nearness = tableOf({
+  'q1|q2': 0.7,
+  'q1|q3': 0.2,
+  'q1|q4': 0.1,
+  'q1|q5': 0.1,
+  'q2|q3': 0.5,
+  'q2|q4': 0.8,
+  'q2|q5': 0.1,
+  'q3|q4': 0.1,
+  'q3|q5': 0.95,
+  'q4|q5': 0.1,
+});
+
+const productionLog = (): LoggedRequest[] => [
+  req('q1', 1, miss('R1')),
+  req('q2', 2, miss('R2')),
+  req('q3', 3, miss('R3')),
+  req('q4', 4, miss('R4')),
+  req('q5', 5, hit('q3')),
+];
+
+const live = () => similarityPolicy({ name: 'live@0.9', threshold: 0.9, similarity: nearness });
+const looser = () =>
+  similarityPolicy({ name: 'candidate@0.6', threshold: 0.6, similarity: nearness });
+const stricter = () =>
+  similarityPolicy({ name: 'candidate@0.99', threshold: 0.99, similarity: nearness });
+
+function catchReplayError(run: () => unknown): ReplayError {
+  try {
+    run();
+  } catch (error) {
+    if (error instanceof ReplayError) return error;
+    throw error;
+  }
+  throw new Error('Expected a ReplayError and nothing was thrown');
+}
+
+// ---------------------------------------------------------------------------
+// The log has to be a log of this cache
+// ---------------------------------------------------------------------------
+
+describe('a log that disagrees with the cache it came from is refused', () => {
+  it('will not replay a hit served by an entry nothing admitted', () => {
+    // The warm-cache trap. A replay starts cold, so this request would be
+    // scored as a miss and the candidate charged for a warm-up artefact.
+    const log = [req('a', 1, miss('A')), req('b', 2, hit('ghost'))];
+    expect(() => validateLog(log)).toThrow(/nothing earlier in the log admitted/);
+  });
+
+  it('will not replay a hit served by an entry the live policy declined to admit', () => {
+    const log = [req('a', 1, miss('A', false)), req('b', 2, hit('a'))];
+    expect(() => validateLog(log)).toThrow(/nothing earlier in the log admitted/);
+  });
+
+  it('will not replay a clock that goes backwards', () => {
+    // Time-to-live arithmetic on an unsorted log expires entries before
+    // they were admitted, so every candidate looks worse than it is.
+    const log = [req('a', 5, miss('A')), req('b', 2, miss('B'))];
+    expect(() => validateLog(log)).toThrow(/earlier than the 5 on the request before it/);
+  });
+
+  it('accepts two requests stamped at the same tick', () => {
+    // Non-decreasing, not strictly increasing. Batched traffic shares a
+    // millisecond, and refusing it would reject most real logs.
+    expect(() => validateLog([req('a', 3, miss('A')), req('b', 3, miss('B'))])).not.toThrow();
+  });
+
+  it('will not replay a miss with no response body', () => {
+    const log = [{ id: 'a', key: 'a', at: 1, observed: { outcome: 'miss', admitted: true } }];
+    expect(() => validateLog(log as unknown as LoggedRequest[])).toThrow(/no response body/);
+  });
+
+  it('rejects duplicate request ids, because entries are named after requests', () => {
+    const log = [req('a', 1, miss('A')), req('a', 2, miss('A2'))];
+    expect(() => validateLog(log)).toThrow(/share the id/);
+  });
+
+  it('rejects a non-integer clock', () => {
+    expect(() => validateLog([req('a', 1.5, miss('A'))])).toThrow(/safe integer/);
+  });
+
+  it('rejects an embedding holding a hole or an infinity', () => {
+    const log = [{ id: 'a', key: 'a', at: 1, embedding: [1, NaN], observed: miss('A') }];
+    expect(() => validateLog(log as unknown as LoggedRequest[])).toThrow(/clears no threshold/);
+  });
+
+  it('refuses an empty log rather than reporting a hit rate of zero over nothing', () => {
+    expect(() => validateLog([])).toThrow(/establishes nothing/);
+    expect(() => naiveReplay({ log: [], candidate: looser() })).toThrow(ReplayError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Verify before predicting
+// ---------------------------------------------------------------------------
+
+describe('the live policy has to reproduce the log before anything is predicted', () => {
+  it('reproduces the observed hit rate exactly, with no divergences', () => {
+    const report = verifyLive(productionLog(), live());
+    expect(report.hits).toBe(1);
+    expect(report.misses).toBe(4);
+    expect(report.hitRate).toBeCloseTo(0.2, 12);
+    expect(report.admissions).toBe(4);
+    expect(report.finalCacheSize).toBe(4);
+    expect(report.divergences).toEqual([]);
+  });
+
+  it('rejects a live policy whose threshold turns a logged hit into a miss', () => {
+    // Reported as a mismatch, not as undeterminable. Both are true; only
+    // the first tells the caller which input was wrong.
+    const error = catchReplayError(() => verifyLive(productionLog(), stricter()));
+    expect(error.code).toBe('policyMismatch');
+    expect(error.requestId).toBe('q5');
+    expect(error.message).toMatch(/not the policy that produced this log/);
+  });
+
+  it('rejects a live policy that hits the right rate from the wrong entry', () => {
+    // Same outcome, different contents. The rate agrees and the cache has
+    // already drifted, so everything after this point is fiction.
+    const log = [req('s1', 1, miss('S1')), req('s2', 2, miss('S2')), req('s3', 3, hit('s1'))];
+    const confused = similarityPolicy({
+      name: 'confused',
+      threshold: 0.9,
+      similarity: tableOf({ 's1|s3': 0.91, 's2|s3': 0.95 }),
+    });
+    const error = catchReplayError(() => verifyLive(log, confused));
+    expect(error.code).toBe('policyMismatch');
+    expect(error.message).toMatch(/rate agrees and the contents do not/);
+  });
+
+  it('rejects a live policy that disagrees about admission alone', () => {
+    const log = [req('a', 1, miss('A', false))];
+    const error = catchReplayError(() =>
+      verifyLive(log, similarityPolicy({ name: 'admits', threshold: 1 })),
+    );
+    expect(error.code).toBe('policyMismatch');
+    expect(error.message).toMatch(/Admission decides what the cache holds/);
+  });
+
+  it('runs before the candidate, so a bad live policy is never blamed on the candidate', () => {
+    const error = catchReplayError(() =>
+      replay({ log: productionLog(), live: stricter(), candidate: looser() }),
+    );
+    expect(error.code).toBe('policyMismatch');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The counterfactual
+// ---------------------------------------------------------------------------
+
+describe('the counterfactual builds only the cache the candidate would have had', () => {
+  it('never admits an entry for a request the candidate would have hit', () => {
+    const { candidate } = replay({ log: productionLog(), live: live(), candidate: looser() });
+    const q2 = candidate.decisions.find((decision) => decision.id === 'q2');
+    expect(q2?.outcome).toBe('hit');
+    expect(q2?.admitted).toBe(false);
+    expect(candidate.decisions.some((each) => each.outcome === 'hit' && each.admitted)).toBe(false);
+  });
+
+  it('misses a later request because the entry it needed was never created', () => {
+    // q4 sits 0.8 from q2, comfortably over the candidate's threshold — and
+    // the candidate hit q2, so no live call, so no entry for q4 to find.
+    const { candidate } = replay({ log: productionLog(), live: live(), candidate: looser() });
+    expect(candidate.decisions.find((decision) => decision.id === 'q4')?.outcome).toBe('miss');
+  });
+
+  it('ends with a smaller cache than production reached', () => {
+    const result = replay({ log: productionLog(), live: live(), candidate: looser() });
+    expect(result.candidate.finalCacheSize).toBe(3);
+    expect(result.live.finalCacheSize).toBe(4);
+  });
+
+  it('reports the honest hit rate', () => {
+    const { candidate } = replay({ log: productionLog(), live: live(), candidate: looser() });
+    expect(candidate.hits).toBe(2);
+    expect(candidate.hitRate).toBeCloseTo(0.4, 12);
+    expect(candidate.basis).toBe('counterfactual');
+    expect(candidate.admissions).toBeLessThanOrEqual(candidate.liveCalls);
+  });
+
+  it('hands the policy a request with no trace of what production decided', () => {
+    // A policy that can read the observed outcome can echo it, and a replay
+    // that reproduces the log because the policy read the log measures
+    // nothing at all.
+    const seen: ReplayRequest[] = [];
+    const spy: Policy = {
+      name: 'spy',
+      lookup(request) {
+        seen.push(request);
+        return null;
+      },
+      admit: () => ({}),
+    };
+    replay({ log: productionLog(), live: live(), candidate: spy, resolve: () => 'shadow' });
+    expect(seen).toHaveLength(5);
+    for (const request of seen) {
+      expect(Object.keys(request).sort()).toEqual(['at', 'embedding', 'id', 'key']);
+    }
+  });
+
+  it('gives the same report twice for the same inputs', () => {
+    const first = replay({ log: productionLog(), live: live(), candidate: looser() });
+    const second = replay({ log: productionLog(), live: live(), candidate: looser() });
+    expect(second).toEqual(first);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The density inflation, measured
+// ---------------------------------------------------------------------------
+
+describe('replaying the observed admissions inflates the cache and the hit rate with it', () => {
+  it('reports a higher hit rate than the honest counterfactual', () => {
+    const honest = replay({ log: productionLog(), live: live(), candidate: looser() }).candidate;
+    const naive = naiveReplay({ log: productionLog(), candidate: looser() });
+    expect(naive.hitRate).toBeCloseTo(0.6, 12);
+    expect(honest.hitRate).toBeCloseTo(0.4, 12);
+    expect(naive.hitRate).toBeGreaterThan(honest.hitRate);
+  });
+
+  it('holds an entry the candidate would never have created', () => {
+    const naive = naiveReplay({ log: productionLog(), candidate: looser() });
+    // q4 hits, and the only thing near enough to serve it is the entry q2's
+    // live call left behind — a call the candidate would not have made.
+    expect(naive.decisions.find((decision) => decision.id === 'q4')?.servedBy).toBe('q2');
+    expect(naive.decisions.find((decision) => decision.id === 'q2')?.outcome).toBe('hit');
+    expect(naive.decisions.find((decision) => decision.id === 'q2')?.admitted).toBe(true);
+  });
+
+  it('admits more entries than it made live calls, which no cache can do', () => {
+    const naive = naiveReplay({ log: productionLog(), candidate: looser() });
+    expect(naive.admissions).toBe(4);
+    expect(naive.liveCalls).toBe(2);
+    expect(naive.admissions).toBeGreaterThan(naive.liveCalls);
+  });
+
+  it('ends denser than the honest replay', () => {
+    const honest = replay({ log: productionLog(), live: live(), candidate: looser() }).candidate;
+    const naive = naiveReplay({ log: productionLog(), candidate: looser() });
+    expect(naive.finalCacheSize).toBeGreaterThan(honest.finalCacheSize);
+  });
+
+  it('labels its own basis so a report cannot be mistaken for an honest one', () => {
+    expect(naiveReplay({ log: productionLog(), candidate: looser() }).basis).toBe(
+      'observedAdmissions',
+    );
+  });
+
+  it('is wrong in whichever direction the divergence runs, not merely optimistic', () => {
+    // A two-slot cache with recency eviction. The candidate hits a1 at a2,
+    // which refreshes that entry and keeps it alive to answer a4. The naive
+    // run admits an entry for a2 anyway, which pushes the entry a4 needed
+    // out of the cache — so here the shortcut UNDERSTATES the candidate.
+    const closeness = tableOf({ 'a1|a2': 0.7, 'a1|a4': 0.95 });
+    const log = [
+      req('a1', 1, miss('A1')),
+      req('a2', 2, miss('A2')),
+      req('a3', 3, miss('A3')),
+      req('a4', 4, miss('A4')),
+    ];
+    const bounded = (name: string, threshold: number) =>
+      similarityPolicy({
+        name,
+        threshold,
+        capacity: 2,
+        evict: 'leastRecentlyUsed',
+        similarity: closeness,
+      });
+
+    const honest = replay({
+      log,
+      live: bounded('live', 0.9),
+      candidate: bounded('candidate', 0.6),
+    }).candidate;
+    const naive = naiveReplay({ log, candidate: bounded('candidate', 0.6) });
+
+    expect(honest.hitRate).toBeCloseTo(0.5, 12);
+    expect(naive.hitRate).toBeCloseTo(0.25, 12);
+    expect(naive.hitRate).toBeLessThan(honest.hitRate);
+    expect(honest.decisions.find((decision) => decision.id === 'a4')?.servedBy).toBe('a1');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fail closed
+// ---------------------------------------------------------------------------
+
+describe('a replay refuses to score what it cannot determine without a live call', () => {
+  it('refuses when the candidate misses a request production served from cache', () => {
+    const error = catchReplayError(() =>
+      replay({ log: productionLog(), live: live(), candidate: stricter() }),
+    );
+    expect(error.code).toBe('undeterminable');
+    expect(error.requestId).toBe('q5');
+    expect(error.message).toMatch(/no live call was made and the log holds no response/);
+    expect(error.message).toMatch(/Supply the body through the resolve option/);
+  });
+
+  it('continues when a resolver supplies the missing body', () => {
+    const result = replay({
+      log: productionLog(),
+      live: live(),
+      candidate: stricter(),
+      resolve: (request) => (request.id === 'q5' ? 'R5' : undefined),
+    });
+    expect(result.candidate.hits).toBe(0);
+    expect(result.candidate.admissions).toBe(5);
+    expect(result.candidate.divergences).toEqual([
+      { id: 'q5', kind: 'hitBecameMiss', observed: 'q3', candidate: null },
+    ]);
+  });
+
+  it('still refuses when the resolver declines to supply one', () => {
+    const error = catchReplayError(() =>
+      replay({
+        log: productionLog(),
+        live: live(),
+        candidate: stricter(),
+        resolve: () => undefined,
+      }),
+    );
+    expect(error.code).toBe('undeterminable');
+  });
+
+  it('rejects a resolver that returns something other than a response body', () => {
+    const error = catchReplayError(() =>
+      replay({
+        log: productionLog(),
+        live: live(),
+        candidate: stricter(),
+        resolve: () => 42 as unknown as string,
+      }),
+    );
+    expect(error.code).toBe('badArgs');
+    expect(error.message).toMatch(/has to return the response body as a string/);
+  });
+
+  it('rejects a resolve option that is not a function', () => {
+    expect(() =>
+      replay({
+        log: productionLog(),
+        live: live(),
+        candidate: looser(),
+        resolve: 'yes' as unknown as () => string,
+      }),
+    ).toThrow(/has to be a function/);
+  });
+
+  it('never calls the resolver for a request the log already has a body for', () => {
+    let calls = 0;
+    replay({
+      log: productionLog(),
+      live: live(),
+      candidate: looser(),
+      resolve: () => {
+        calls++;
+        return 'unused';
+      },
+    });
+    expect(calls).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// What the report says
+// ---------------------------------------------------------------------------
+
+describe('the report describes the replay it actually ran', () => {
+  it('names the divergences by kind', () => {
+    const { candidate } = replay({ log: productionLog(), live: live(), candidate: looser() });
+    expect(candidate.divergences).toEqual([
+      { id: 'q2', kind: 'missBecameHit', observed: null, candidate: 'q1' },
+    ]);
+  });
+
+  it('flags a hit that came from a different entry than production served', () => {
+    // Not a rate change, and worth naming: the same question got a
+    // different answer, so a run that looks like a pure win on rate may
+    // have changed what users were told.
+    const log = [
+      req('r1', 1, miss('P1'), 'p'),
+      req('r2', 5, hit('r1'), 'p'),
+      req('r3', 12, miss('P3'), 'p'),
+      req('r4', 13, hit('r3'), 'p'),
+    ];
+    const result = replay({
+      log,
+      live: similarityPolicy({ name: 'live-ttl10', threshold: 1, ttl: 10 }),
+      candidate: similarityPolicy({ name: 'candidate-ttl20', threshold: 1, ttl: 20 }),
+    });
+    expect(result.live.hitRate).toBeCloseTo(0.5, 12);
+    expect(result.candidate.hitRate).toBeCloseTo(0.75, 12);
+    expect(result.candidate.divergences).toEqual([
+      { id: 'r3', kind: 'missBecameHit', observed: null, candidate: 'r1' },
+      { id: 'r4', kind: 'servedByDifferentEntry', observed: 'r3', candidate: 'r1' },
+    ]);
+  });
+
+  it('records the cache size the policy actually saw at each decision', () => {
+    const { candidate } = replay({ log: productionLog(), live: live(), candidate: looser() });
+    expect(candidate.decisions.map((decision) => decision.cacheSize)).toEqual([0, 1, 1, 2, 3]);
+  });
+
+  it('is frozen, so a caller cannot edit a hit rate into it', () => {
+    const { candidate } = replay({ log: productionLog(), live: live(), candidate: looser() });
+    expect(() => {
+      (candidate as { hitRate: number }).hitRate = 1;
+    }).toThrow(TypeError);
+  });
+});
