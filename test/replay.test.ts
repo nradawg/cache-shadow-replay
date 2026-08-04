@@ -493,6 +493,7 @@ describe('a replay refuses to score what it cannot determine without a live call
         live: live(),
         candidate: stricter(),
         responses,
+        experiment: 'retry',
         resolve: async (request) => {
           calls += 1;
           if (calls === 1) throw new Error('429 from the model');
@@ -519,6 +520,7 @@ describe('a replay refuses to score what it cannot determine without a live call
         live: live(),
         candidate: stricter(),
         responses,
+        experiment: 'memo',
         resolve: async () => {
           calls += 1;
           return 'shadow';
@@ -556,27 +558,50 @@ describe('a replay refuses to score what it cannot determine without a live call
     expect(bodies).toContain('B');
   });
 
-  it('defaults the namespace to the log, so two logs never share entries', async () => {
-    const responses: ReplayResponses = new Map();
-    let calls = 0;
-    const run = (log: LoggedRequest[]) =>
+  it('will not share a responses map without being told what it belongs to', async () => {
+    // No fingerprint this module could compute would separate the runs
+    // that matter: the case you share a memo for is the SAME log against
+    // a different model or tenant, and a digest over the log cannot see
+    // either. So it is asked for rather than guessed.
+    await expect(
       replay({
-        log,
+        log: productionLog(),
+        live: live(),
+        candidate: looser(),
+        responses: new Map(),
+      }),
+    ).rejects.toThrow(/needs a non-empty experiment name/);
+    await expect(
+      replay({
+        log: productionLog(),
+        live: live(),
+        candidate: looser(),
+        responses: new Map(),
+        experiment: '',
+      }),
+    ).rejects.toThrow(/needs a non-empty experiment name/);
+  });
+
+  it('keeps the same log against two models apart', async () => {
+    // The exact case a log fingerprint would have collided on.
+    const responses: ReplayResponses = new Map();
+    const bodies: string[] = [];
+    const run = (model: string) =>
+      replay({
+        log: productionLog(),
         live: live(),
         candidate: stricter(),
         responses,
+        experiment: `acme/${model}/v1`,
         resolve: async () => {
-          calls += 1;
-          return 'shadow';
+          bodies.push(model);
+          return `body-from-${model}`;
         },
       });
-    await run(productionLog());
-    const first = calls;
-    await run(productionLog());
-    expect(calls).toBe(first); // same log, memo reused
-    const changed = [...productionLog(), req('q6', 99, miss('F'), 'six')];
-    await run(changed);
-    expect(calls).toBeGreaterThan(first); // different log, nothing reused
+    await run('sonnet');
+    await run('opus');
+    expect(bodies).toContain('sonnet');
+    expect(bodies).toContain('opus');
   });
 
   it('coalesces two concurrent replays onto one paid call', async () => {
@@ -665,6 +690,7 @@ describe('a replay refuses to score what it cannot determine without a live call
         live: live(),
         candidate: stricter(),
         responses,
+        experiment: 'failed',
         resolve: async () => {
           throw new Error('429');
         },

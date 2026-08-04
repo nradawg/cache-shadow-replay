@@ -140,15 +140,20 @@ export interface ReplayOptions {
    */
   readonly responses?: ReplayResponses;
   /**
-   * Names this experiment, and namespaces `responses` with it.
+   * Names this experiment, and namespaces `responses` with it. Required
+   * whenever `responses` is supplied.
    *
-   * Request ids are unique within one log and nowhere else. A memo shared
-   * across tenants, models, or a changed log would otherwise hand the new
-   * candidate the old experiment's body for a colliding id — silently,
-   * and in the one place the caller is trusting to save money.
+   * Request ids are unique within one log and nowhere else, so a shared
+   * memo needs something else to separate entries by — and no fingerprint
+   * this module could compute would do it. A digest over the log misses
+   * tenant and model identity entirely, and two runs of the same log
+   * against different models are exactly the case a caller shares a memo
+   * for. Guessing produces one tenant's paid response handed to another's
+   * policy, silently, in the one place the caller is trusting to save
+   * money. So it is asked for.
    *
-   * Defaults to a fingerprint of the log itself, so two different logs
-   * never share entries even when the caller names neither.
+   * Scope it to whatever makes two runs genuinely the same run:
+   * `${tenant}/${model}/${logVersion}`.
    */
   readonly experiment?: string;
 }
@@ -356,30 +361,6 @@ function snapshotLog(log: readonly LoggedRequest[]): readonly LoggedRequest[] {
       }) as LoggedRequest;
     }),
   );
-}
-
-/**
- * The namespace a memo entry is stored under.
- *
- * A caller who names the experiment gets that name. A caller who does not
- * gets a fingerprint of the log, which is the same across a retry of the
- * same run and different across every other one — so the default is safe
- * rather than merely convenient.
- */
-function experimentOf(named: string | undefined, log: readonly LoggedRequest[]): string {
-  if (named !== undefined) return named;
-  // FNV-1a over the identity fields. Not a security hash; a collision here
-  // costs a wasted shadow call, not a wrong answer, because the id is
-  // still part of the key.
-  let hash = 0x811c9dc5;
-  for (const logged of log) {
-    const line = `${logged.id}\u0001${logged.key}\u0001${logged.at}\u0001${logged.observed.outcome}`;
-    for (let index = 0; index < line.length; index += 1) {
-      hash ^= line.charCodeAt(index);
-      hash = Math.imul(hash, 0x01000193) >>> 0;
-    }
-  }
-  return `log:${hash.toString(16)}:${log.length}`;
 }
 
 interface Hooks {
@@ -701,6 +682,16 @@ export async function replay(options: ReplayOptions): Promise<ReplayResult> {
       'badArgs',
     );
   }
+  if (options.responses !== undefined && (options.experiment ?? '').length === 0) {
+    throw new ReplayError(
+      'Sharing a responses map needs a non-empty experiment name. Request ids are unique ' +
+        'within one log and nowhere else, so without one this cannot tell two runs apart — and ' +
+        'no fingerprint computed from the log would either, because the case you share a memo ' +
+        'for is the same log against a different model or tenant. Pass something like ' +
+        '`${tenant}/${model}/${logVersion}`.',
+      'badArgs',
+    );
+  }
 
   // A snapshot, taken once, before anything is validated.
   //
@@ -712,7 +703,6 @@ export async function replay(options: ReplayOptions): Promise<ReplayResult> {
   // replay of one log.
   const log = snapshotLog(options.log);
 
-  const namespace = experimentOf(options.experiment, log);
   const liveReport = await verifySnapshot(log, options.live);
   const candidate = guardPolicy(options.candidate);
   const candidateReport = await walkCounterfactual(
@@ -721,7 +711,7 @@ export async function replay(options: ReplayOptions): Promise<ReplayResult> {
     options.resolve,
     {},
     options.responses,
-    namespace,
+    options.experiment,
   );
   return Object.freeze({ live: liveReport, candidate: candidateReport });
 }

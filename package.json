@@ -1,7 +1,7 @@
 {
   "name": "cache-shadow-replay",
   "version": "0.1.0",
-  "description": "Shadow-mode replay for semantic caches — simulates the cache a candidate policy would actually have built, never the one the log recorded, and refuses to score what it cannot determine without a live call.",
+  "description": "Shadow-mode replay for semantic caches \u2014 simulates the cache a candidate policy would actually have built, never the one the log recorded, and refuses to score what it cannot determine without a live call.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -32,5 +32,11 @@
     "@types/node": "^26.1.2",
     "typescript": "^5.5.0",
     "vitest": "^2.0.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
   }
 }
