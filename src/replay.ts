@@ -124,6 +124,21 @@ export interface ReplayOptions {
   readonly live: Policy;
   readonly candidate: Policy;
   readonly resolve?: ResponseResolver;
+  /**
+   * Shadow responses already paid for, keyed by request id.
+   *
+   * Read before the resolver is called and written to after, so a replay
+   * that fails halfway — a 429, a policy that throws on request 800 —
+   * does not bill the caller a second time for the 799 calls that already
+   * succeeded. The map is the caller's and is mutated in place, so it
+   * survives the throw.
+   *
+   * It is also the only way a retry produces the SAME simulated cache:
+   * model calls are not deterministic, and a second run that gets
+   * different bodies builds a different cache and reports a different
+   * number for the same experiment.
+   */
+  readonly responses?: Map<string, string>;
 }
 
 export interface ReplayResult {
@@ -267,6 +282,43 @@ function summarise(
   });
 }
 
+/**
+ * A frozen copy of the log, deep enough that nothing the caller holds can
+ * change what was scored.
+ *
+ * Validation happens against the copy, so the values checked are the
+ * values used — checking the caller's array and then reading it again
+ * later validates one thing and replays another.
+ */
+function snapshotLog(log: readonly LoggedRequest[]): readonly LoggedRequest[] {
+  if (!Array.isArray(log)) {
+    throw new ReplayError('The log has to be an array of logged requests.', 'badArgs');
+  }
+  return Object.freeze(
+    log.map((logged) => {
+      if (logged === null || typeof logged !== 'object') {
+        throw new ReplayError('Every entry in the log has to be a logged request object.', 'badArgs');
+      }
+      const observed = logged.observed;
+      if (observed === null || typeof observed !== 'object') {
+        throw new ReplayError(
+          `Logged request ${String(logged.id)} has no observed outcome.`,
+          'badArgs',
+        );
+      }
+      return Object.freeze({
+        ...logged,
+        // The embedding too: a policy comparing vectors across an await
+        // must compare the ones that were validated, not whatever the
+        // producer has since written into the same array.
+        embedding:
+          logged.embedding === undefined ? undefined : Object.freeze([...logged.embedding]),
+        observed: Object.freeze({ ...observed }),
+      }) as LoggedRequest;
+    }),
+  );
+}
+
 interface Hooks {
   /** Runs as soon as the outcome is known, before any response is needed. */
   readonly onOutcome?: (
@@ -291,6 +343,7 @@ async function walkCounterfactual(
   policy: Policy,
   resolve: ResponseResolver | undefined,
   hooks: Hooks = {},
+  responses?: Map<string, string>,
 ): Promise<ReplayReport> {
   let entries: CacheEntry[] = [];
   const decisions: Decision[] = [];
@@ -311,7 +364,7 @@ async function walkCounterfactual(
     if (servedBy !== null) {
       entries = touch(entries, servedBy, request.at);
     } else {
-      const response = await liveResponse(logged, request, resolve);
+      const response = await liveResponse(logged, request, resolve, responses);
       const decision = policy.admit(request, response);
       if (decision !== null) {
         entries = admitInto(entries, makeEntry(request, response, decision.ttl), policy);
@@ -340,12 +393,19 @@ async function liveResponse(
   logged: LoggedRequest,
   request: ReplayRequest,
   resolve: ResponseResolver | undefined,
+  responses: Map<string, string> | undefined,
 ): Promise<string> {
   if (logged.observed.outcome === 'miss') return logged.observed.response;
 
+  const remembered = responses?.get(logged.id);
+  if (typeof remembered === 'string') return remembered;
+
   if (resolve !== undefined) {
     const supplied = await resolve(request);
-    if (typeof supplied === 'string') return supplied;
+    if (typeof supplied === 'string') {
+      responses?.set(logged.id, supplied);
+      return supplied;
+    }
     if (supplied !== undefined) {
       throw new ReplayError(
         `The resolver returned ${typeof supplied} for request ${logged.id}; it has to return the ` +
@@ -498,8 +558,32 @@ export async function replay(options: ReplayOptions): Promise<ReplayResult> {
     );
   }
 
-  const liveReport = await verifyLive(options.log, options.live);
+  if (options.responses !== undefined && !(options.responses instanceof Map)) {
+    throw new ReplayError(
+      `The responses option has to be a Map of request id to response body, and got ` +
+        `${typeof options.responses}.`,
+      'badArgs',
+    );
+  }
+
+  // A snapshot, taken once, before anything is validated.
+  //
+  // Both passes iterate this array across `await` boundaries now, and the
+  // caller still holds the original. A producer appending to it while a
+  // shadow call is pending would have the candidate pass score a
+  // different set of requests than the live pass verified — two reports
+  // that disagree about how many requests there were, presented as one
+  // replay of one log.
+  const log = snapshotLog(options.log);
+
+  const liveReport = await verifyLive(log, options.live);
   const candidate = guardPolicy(options.candidate);
-  const candidateReport = await walkCounterfactual(options.log, candidate, options.resolve);
+  const candidateReport = await walkCounterfactual(
+    log,
+    candidate,
+    options.resolve,
+    {},
+    options.responses,
+  );
   return Object.freeze({ live: liveReport, candidate: candidateReport });
 }

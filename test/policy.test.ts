@@ -99,6 +99,28 @@ describe('what a policy returns is checked before the replay acts on it', () => 
     );
   });
 
+  it('refuses an admit callback that forgets to return', async () => {
+    const log = [req('a', 1, miss('A'))];
+    const policy = similarityPolicy({
+      name: 'sloppy',
+      threshold: 1,
+      admit: (() => undefined) as unknown as () => boolean,
+    });
+    await expect(verifyLive(log, policy)).rejects.toThrow(/has to return true or false/);
+  });
+
+  it('keeps the cosine finite for vectors that overflow when squared', async () => {
+    // Every component is finite and the two vectors are identical, so the
+    // answer is 1. Squaring first gives Infinity / Infinity — NaN, which
+    // clears no threshold, from an input that passed every check.
+    const huge = [Number.MAX_VALUE, Number.MAX_VALUE];
+    expect(cosineSimilarity(huge, huge)).toBeCloseTo(1, 12);
+    expect(cosineSimilarity(huge, [Number.MAX_VALUE, -Number.MAX_VALUE])).toBeCloseTo(0, 12);
+    // And the tiny end, where squaring underflows to zero instead.
+    const tiny = [Number.MIN_VALUE, Number.MIN_VALUE];
+    expect(cosineSimilarity(tiny, tiny)).toBeCloseTo(1, 12);
+  });
+
   it('refuses an infinite similarity score', async () => {
     // Above every threshold, so an overflowing scorer serves that entry
     // ahead of every genuine match and reports the number as a finding.

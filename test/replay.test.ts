@@ -456,6 +456,91 @@ describe('a replay refuses to score what it cannot determine without a live call
     ).rejects.toThrow(/429 from the model/);
   });
 
+  it('scores the log it validated, not the one the caller keeps writing to', async () => {
+    // Both passes iterate across awaits now. A producer appending while a
+    // shadow call is pending would have the candidate pass score a
+    // different set of requests than the live pass verified — two reports
+    // that disagree about how many requests there were, presented as one
+    // replay of one log.
+    const log = productionLog();
+    const size = log.length;
+    const result = await replay({
+      log,
+      live: live(),
+      candidate: stricter(),
+      resolve: async () => {
+        log.push(req('injected', 99, miss('X')));
+        return 'shadow';
+      },
+    });
+    expect(log.length).toBeGreaterThan(size);
+    expect(result.live.requests).toBe(size);
+    expect(result.candidate.requests).toBe(size);
+    expect(result.candidate.decisions.some((each) => each.id === 'injected')).toBe(false);
+  });
+
+  it('does not pay for the same shadow call twice across a retry', async () => {
+    // Model calls cost money and are not deterministic. A run that dies on
+    // request 800 must not re-bill the 799 that succeeded — and a retry
+    // that gets different bodies builds a different cache and reports a
+    // different number for the same experiment.
+    const responses = new Map<string, string>();
+    let calls = 0;
+    const attempt = () =>
+      replay({
+        log: productionLog(),
+        live: live(),
+        candidate: stricter(),
+        responses,
+        resolve: async (request) => {
+          calls += 1;
+          if (calls === 1) throw new Error('429 from the model');
+          return `shadow:${request.id}`;
+        },
+      });
+
+    await expect(attempt()).rejects.toThrow(/429/);
+    const first = calls;
+    const result = await attempt();
+    expect(result.candidate.decisions).toHaveLength(productionLog().length);
+    const paid = calls - first;
+    // The retry paid only for what the failed run never got an answer for.
+    expect(paid).toBeLessThan(calls);
+    expect(responses.size).toBe(paid);
+  });
+
+  it('prefers a remembered response over calling the resolver again', async () => {
+    const responses = new Map<string, string>();
+    let calls = 0;
+    const run = () =>
+      replay({
+        log: productionLog(),
+        live: live(),
+        candidate: stricter(),
+        responses,
+        resolve: async () => {
+          calls += 1;
+          return 'shadow';
+        },
+      });
+    const first = await run();
+    const paid = calls;
+    const second = await run();
+    expect(calls).toBe(paid);
+    expect(second.candidate.hitRate).toBe(first.candidate.hitRate);
+  });
+
+  it('rejects a responses option that is not a Map', async () => {
+    await expect(
+      replay({
+        log: productionLog(),
+        live: live(),
+        candidate: looser(),
+        responses: {} as unknown as Map<string, string>,
+      }),
+    ).rejects.toThrow(/has to be a Map/);
+  });
+
   it('rejects a resolve option that is not a function', async () => {
     await expect(replay({
         log: productionLog(),

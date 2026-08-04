@@ -213,6 +213,7 @@ export function cosineSimilarity(a: readonly number[], b: readonly number[]): nu
   }
 
   let dot = 0;
+  let scale = 0;
   let normA = 0;
   let normB = 0;
   for (let index = 0; index < a.length; index++) {
@@ -231,6 +232,25 @@ export function cosineSimilarity(a: readonly number[], b: readonly number[]): nu
         'badArgs',
       );
     }
+    if (Math.abs(left) > scale) scale = Math.abs(left);
+    if (Math.abs(right) > scale) scale = Math.abs(right);
+  }
+
+  // Scaled, because squaring is where a perfectly finite vector stops
+  // being finite. Two identical arrays of Number.MAX_VALUE give
+  // Infinity / Infinity — NaN, from an input that passed every check
+  // above, on a pair that is exactly similar.
+  if (scale === 0) {
+    throw new ReplayError(
+      'A zero vector has no direction, so its cosine against anything is zero over zero. An ' +
+        'embedder that returned all zeros failed, and treating that as "similar to nothing" ' +
+        'hides the failure inside a hit rate. Drop the request from the log or key it exactly.',
+      'badArgs',
+    );
+  }
+  for (let index = 0; index < a.length; index += 1) {
+    const left = (a[index] as number) / scale;
+    const right = (b[index] as number) / scale;
     dot += left * right;
     normA += left * left;
     normB += right * right;
@@ -244,7 +264,16 @@ export function cosineSimilarity(a: readonly number[], b: readonly number[]): nu
       'badArgs',
     );
   }
-  return dot / Math.sqrt(normA * normB);
+  const cosine = dot / Math.sqrt(normA * normB);
+  if (!Number.isFinite(cosine)) {
+    throw new ReplayError(
+      `The cosine of these embeddings is ${String(cosine)}. Every component is finite, so the ` +
+        'loss happened in the arithmetic, and a score that is not a number cannot be compared ' +
+        'against a threshold in either direction.',
+      'badArgs',
+    );
+  }
+  return cosine;
 }
 
 export interface SimilarityPolicyOptions {
@@ -349,7 +378,23 @@ export function similarityPolicy(options: SimilarityPolicyOptions): Policy {
     },
 
     admit(request, response) {
-      if (shouldAdmit !== undefined && !shouldAdmit(request, response)) return null;
+      if (shouldAdmit !== undefined) {
+        const wanted = shouldAdmit(request, response);
+        // Not truthiness. A callback that falls off the end returns
+        // undefined, which reads as "do not admit" — a report with
+        // missing admissions, understated hits, and no error anywhere to
+        // say the adapter is broken.
+        if (typeof wanted !== 'boolean') {
+          throw new ReplayError(
+            `The admit callback returned ${String(wanted)} for request ${request.id}; it has to ` +
+              'return true or false. Undefined is what a function returns when it forgets to, ' +
+              'and reading that as a decline builds a cache that admits nothing.',
+            'badPolicy',
+            request.id,
+          );
+        }
+        if (!wanted) return null;
+      }
       return ttl === undefined ? {} : { ttl };
     },
   });
