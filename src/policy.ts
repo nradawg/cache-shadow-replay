@@ -127,12 +127,17 @@ export function guardPolicy(policy: Policy): Policy {
       // it holds, and the divergence surfaces requests later as an
       // unexplained miss.
       const chosen = policy.lookup(request, Object.freeze([...entries]));
-      if (chosen === null || chosen === undefined) return null;
+      // `null` only. `undefined` is what a function returns when it falls
+      // off the end without returning anything, and reading that as a miss
+      // turns the most common bug a policy can have into a complete,
+      // plausible, entirely false hit rate.
+      if (chosen === null) return null;
       if (typeof chosen !== 'string') {
         throw new ReplayError(
           `Policy ${JSON.stringify(policy.name)} returned ${typeof chosen} from lookup for ` +
             `request ${request.id}; it has to return an entry id or null. Returning null for a ` +
-            'miss is the whole of the miss case.',
+            'miss is the whole of the miss case, and undefined is not null — a policy that ' +
+            'forgets to return is a policy whose every request is scored as a miss.',
           'badPolicy',
           request.id,
         );
@@ -152,11 +157,14 @@ export function guardPolicy(policy: Policy): Policy {
 
     admit(request, response) {
       const decision = policy.admit(request, response);
-      if (decision === null || decision === undefined) return null;
+      // Same rule, same reason: `undefined` here builds a cache that
+      // admits nothing and reports a hit rate of zero as a measurement.
+      if (decision === null) return null;
       if (typeof decision !== 'object') {
         throw new ReplayError(
           `Policy ${JSON.stringify(policy.name)} returned ${typeof decision} from admit for ` +
-            `request ${request.id}; it has to return an admission decision object or null.`,
+            `request ${request.id}; it has to return an admission decision object or null. ` +
+            'Undefined is not null, and a policy that forgets to return admits nothing.',
           'badPolicy',
           request.id,
         );
@@ -308,11 +316,13 @@ export function similarityPolicy(options: SimilarityPolicyOptions): Policy {
       let bestScore = -Infinity;
       for (const entry of entries) {
         const score = similarity(request, entry);
-        if (typeof score !== 'number' || Number.isNaN(score)) {
+        if (typeof score !== 'number' || !Number.isFinite(score)) {
           throw new ReplayError(
             `The similarity function returned ${String(score)} comparing request ${request.id} ` +
               `with entry ${entry.id}. A NaN score is below every threshold, so the request would ` +
-              'be recorded as a miss and the policy blamed for a broken comparison.',
+              'be recorded as a miss and the policy blamed for a broken comparison; an infinite ' +
+              'one is above every threshold, so an overflowing scorer would serve that entry ' +
+              'ahead of every real match and report the inflated hit rate as a finding.',
             'badPolicy',
             request.id,
           );

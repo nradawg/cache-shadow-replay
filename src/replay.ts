@@ -103,8 +103,20 @@ export interface ReplayReport {
  * a replay that costs money and cannot be deterministic. A resolver that
  * returns undefined leaves the replay exactly where it was — unable to
  * continue — and the refusal stands.
+ *
+ * Async, because the thing it actually wraps is a model client, and those
+ * return promises. A synchronous-only resolver would force the caller to
+ * precompute the responses — which cannot be done, because WHICH requests
+ * need a shadow call depends on decisions the replay has not made yet.
+ *
+ * The replay awaits each one in order and never overlaps them: request
+ * n+1's cache state depends on what request n's call returned, so a
+ * concurrent resolver would be answering about a cache that does not
+ * exist yet.
  */
-export type ResponseResolver = (request: ReplayRequest) => string | undefined;
+export type ResponseResolver = (
+  request: ReplayRequest,
+) => string | undefined | Promise<string | undefined>;
 
 export interface ReplayOptions {
   readonly log: readonly LoggedRequest[];
@@ -274,12 +286,12 @@ interface Hooks {
  * of information — a policy that misses where production hit needs a
  * response nobody ever asked for.
  */
-function walkCounterfactual(
+async function walkCounterfactual(
   log: readonly LoggedRequest[],
   policy: Policy,
   resolve: ResponseResolver | undefined,
   hooks: Hooks = {},
-): ReplayReport {
+): Promise<ReplayReport> {
   let entries: CacheEntry[] = [];
   const decisions: Decision[] = [];
 
@@ -299,7 +311,7 @@ function walkCounterfactual(
     if (servedBy !== null) {
       entries = touch(entries, servedBy, request.at);
     } else {
-      const response = liveResponse(logged, request, resolve);
+      const response = await liveResponse(logged, request, resolve);
       const decision = policy.admit(request, response);
       if (decision !== null) {
         entries = admitInto(entries, makeEntry(request, response, decision.ttl), policy);
@@ -324,15 +336,15 @@ function walkCounterfactual(
  * admitting nothing all produce a number, and none of them produce the
  * right one.
  */
-function liveResponse(
+async function liveResponse(
   logged: LoggedRequest,
   request: ReplayRequest,
   resolve: ResponseResolver | undefined,
-): string {
+): Promise<string> {
   if (logged.observed.outcome === 'miss') return logged.observed.response;
 
   if (resolve !== undefined) {
-    const supplied = resolve(request);
+    const supplied = await resolve(request);
     if (typeof supplied === 'string') return supplied;
     if (supplied !== undefined) {
       throw new ReplayError(
@@ -413,7 +425,7 @@ export function naiveReplay(options: { log: readonly LoggedRequest[]; candidate:
  * changed with a deploy halfway through the window: all of them produce a
  * plausible candidate number and all of them are caught here.
  */
-export function verifyLive(log: readonly LoggedRequest[], live: Policy): ReplayReport {
+export async function verifyLive(log: readonly LoggedRequest[], live: Policy): Promise<ReplayReport> {
   validateLog(log);
   const policy = guardPolicy(live);
 
@@ -474,7 +486,7 @@ export function verifyLive(log: readonly LoggedRequest[], live: Policy): ReplayR
  * prefix before the first undeterminable request is a number the caller
  * will read as a hit rate over the log.
  */
-export function replay(options: ReplayOptions): ReplayResult {
+export async function replay(options: ReplayOptions): Promise<ReplayResult> {
   if (options === null || typeof options !== 'object') {
     throw new ReplayError('replay needs an options object with log, live, and candidate.', 'badArgs');
   }
@@ -486,8 +498,8 @@ export function replay(options: ReplayOptions): ReplayResult {
     );
   }
 
-  const liveReport = verifyLive(options.log, options.live);
+  const liveReport = await verifyLive(options.log, options.live);
   const candidate = guardPolicy(options.candidate);
-  const candidateReport = walkCounterfactual(options.log, candidate, options.resolve);
+  const candidateReport = await walkCounterfactual(options.log, candidate, options.resolve);
   return Object.freeze({ live: liveReport, candidate: candidateReport });
 }

@@ -41,7 +41,7 @@ const stub = (over: Partial<Policy> = {}): Policy => ({
 // ---------------------------------------------------------------------------
 
 describe('what a policy returns is checked before the replay acts on it', () => {
-  it('rejects a hit against an entry the cache does not hold', () => {
+  it('rejects a hit against an entry the cache does not hold', async () => {
     // The replay would count a hit and be unable to say what response was
     // served — a hit rate against nothing.
     const inventing = stub({ lookup: () => 'never-admitted' });
@@ -49,7 +49,7 @@ describe('what a policy returns is checked before the replay acts on it', () => 
     expect(() => naiveReplay({ log, candidate: inventing })).toThrow(/is not in the cache it was shown/);
   });
 
-  it('rejects a hit against an entry that has already expired', () => {
+  it('rejects a hit against an entry that has already expired', async () => {
     // The same failure with a plausible cause: a policy holding an id from
     // an earlier lookup, after the entry timed out.
     let remembered: string | null = null;
@@ -75,20 +75,49 @@ describe('what a policy returns is checked before the replay acts on it', () => 
     expect(() => naiveReplay({ log, candidate: stale })).toThrow(ReplayError);
   });
 
-  it('rejects a lookup that returns something other than an id or null', () => {
+  it('rejects a lookup that returns something other than an id or null', async () => {
     const wrong = stub({ lookup: () => 0 as unknown as string });
     expect(() => naiveReplay({ log: [req('a', 1, miss('A'))], candidate: wrong })).toThrow(
       /has to return an entry id or null/,
     );
   });
 
-  it('treats undefined from lookup as a miss rather than a crash', () => {
+  it('refuses undefined from lookup rather than reading it as a miss', async () => {
+    // A function that falls off the end returns undefined. Reading that as
+    // "no entry served this" is the most common bug a policy can have,
+    // scored as a complete and entirely plausible hit rate of zero.
     const sloppy = stub({ lookup: () => undefined as unknown as null });
-    const report = naiveReplay({ log: [req('a', 1, miss('A'))], candidate: sloppy });
-    expect(report.misses).toBe(1);
+    expect(() => naiveReplay({ log: [req('a', 1, miss('A'))], candidate: sloppy })).toThrow(
+      /undefined is not null/,
+    );
   });
 
-  it('rejects a time-to-live of zero', () => {
+  it('refuses undefined from admit rather than reading it as a decline', async () => {
+    const sloppy = stub({ admit: () => undefined as unknown as null });
+    expect(() => naiveReplay({ log: [req('a', 1, miss('A'))], candidate: sloppy })).toThrow(
+      /Undefined is not null/,
+    );
+  });
+
+  it('refuses an infinite similarity score', async () => {
+    // Above every threshold, so an overflowing scorer serves that entry
+    // ahead of every genuine match and reports the number as a finding.
+    const log = [req('a', 1, miss('A')), req('b', 2, miss('B'))];
+    const policy = similarityPolicy({
+      name: 'overflow',
+      threshold: 1,
+      similarity: () => Infinity,
+    });
+    await expect(verifyLive(log, policy)).rejects.toThrow(/infinite one is above every threshold/);
+    const negative = similarityPolicy({
+      name: 'underflow',
+      threshold: 1,
+      similarity: () => -Infinity,
+    });
+    await expect(verifyLive(log, negative)).rejects.toThrow(/below every threshold/);
+  });
+
+  it('rejects a time-to-live of zero', async () => {
     // A ttl of zero expires the entry at the tick it was admitted, so it
     // never serves anything and the policy looks like it never hits.
     const instant = stub({ admit: () => ({ ttl: 0 }) });
@@ -97,48 +126,48 @@ describe('what a policy returns is checked before the replay acts on it', () => 
     );
   });
 
-  it('rejects a fractional time-to-live', () => {
+  it('rejects a fractional time-to-live', async () => {
     const fractional = stub({ admit: () => ({ ttl: 2.5 }) });
     expect(() => naiveReplay({ log: [req('a', 1, miss('A'))], candidate: fractional })).toThrow(
       ReplayError,
     );
   });
 
-  it('rejects an admit that returns something other than a decision or null', () => {
+  it('rejects an admit that returns something other than a decision or null', async () => {
     const wrong = stub({ admit: () => true as unknown as null });
     expect(() => naiveReplay({ log: [req('a', 1, miss('A'))], candidate: wrong })).toThrow(
       /admission decision object or null/,
     );
   });
 
-  it('accepts null from admit as a live call that was not cached', () => {
+  it('accepts null from admit as a live call that was not cached', async () => {
     const declining = stub({ admit: () => null });
     const report = naiveReplay({ log: [req('a', 1, miss('A'))], candidate: declining });
     expect(report.admissions).toBe(0);
     expect(report.finalCacheSize).toBe(0);
   });
 
-  it('rejects a nameless policy, because two reports would be indistinguishable', () => {
+  it('rejects a nameless policy, because two reports would be indistinguishable', async () => {
     expect(() => guardPolicy(stub({ name: '' }))).toThrow(/non-empty name/);
   });
 
-  it('rejects a policy missing either half of the decision', () => {
+  it('rejects a policy missing either half of the decision', async () => {
     expect(() => guardPolicy({ name: 'half', lookup: () => null } as unknown as Policy)).toThrow(
       /both a lookup and an admit/,
     );
   });
 
-  it('rejects a capacity below one', () => {
+  it('rejects a capacity below one', async () => {
     expect(() => guardPolicy(stub({ capacity: 0 }))).toThrow(/at least one/);
   });
 
-  it('rejects an eviction order it does not implement', () => {
+  it('rejects an eviction order it does not implement', async () => {
     expect(() => guardPolicy(stub({ evict: 'random' as unknown as 'insertion' }))).toThrow(
       /"insertion" or "leastRecentlyUsed"/,
     );
   });
 
-  it('does not let a policy mutate the cache it was handed', () => {
+  it('does not let a policy mutate the cache it was handed', async () => {
     // `readonly` is a compile-time word. A splice inside lookup would
     // delete an entry the replay still believes it holds.
     const hostile = stub({
@@ -157,36 +186,36 @@ describe('what a policy returns is checked before the replay acts on it', () => 
 // ---------------------------------------------------------------------------
 
 describe('a similarity that cannot be computed is refused rather than scored', () => {
-  it('gives one for identical vectors and zero for orthogonal ones', () => {
+  it('gives one for identical vectors and zero for orthogonal ones', async () => {
     expect(cosineSimilarity([1, 0], [1, 0])).toBeCloseTo(1, 12);
     expect(cosineSimilarity([1, 0], [0, 1])).toBeCloseTo(0, 12);
   });
 
-  it('is unaffected by magnitude', () => {
+  it('is unaffected by magnitude', async () => {
     expect(cosineSimilarity([3, 4], [30, 40])).toBeCloseTo(1, 12);
   });
 
-  it('refuses two embeddings of different width', () => {
+  it('refuses two embeddings of different width', async () => {
     expect(() => cosineSimilarity([1, 0], [1, 0, 0])).toThrow(/2-dimension embedding with a 3/);
   });
 
-  it('refuses a zero vector rather than calling it dissimilar to everything', () => {
+  it('refuses a zero vector rather than calling it dissimilar to everything', async () => {
     // An embedder that returned all zeros failed. Scoring it as zero hides
     // the failure inside a hit rate.
     expect(() => cosineSimilarity([0, 0], [1, 1])).toThrow(/zero vector has no direction/);
   });
 
-  it('refuses an infinity in an embedding', () => {
+  it('refuses an infinity in an embedding', async () => {
     expect(() => cosineSimilarity([1, Infinity], [1, 1])).toThrow(/clears no threshold/);
   });
 
-  it('refuses a hole in a sparse embedding', () => {
+  it('refuses a hole in a sparse embedding', async () => {
     const sparse: number[] = [1];
     sparse[2] = 1;
     expect(() => cosineSimilarity(sparse, [1, 1, 1])).toThrow(ReplayError);
   });
 
-  it('turns a NaN from an injected similarity into an error, not a miss', () => {
+  it('turns a NaN from an injected similarity into an error, not a miss', async () => {
     // NaN is below every threshold, so the request would be recorded as a
     // miss and the policy blamed for a broken comparison.
     const broken = similarityPolicy({
@@ -198,7 +227,7 @@ describe('a similarity that cannot be computed is refused rather than scored', (
     expect(() => naiveReplay({ log, candidate: broken })).toThrow(/A NaN score is below every threshold/);
   });
 
-  it('refuses a threshold that is not a finite number', () => {
+  it('refuses a threshold that is not a finite number', async () => {
     expect(() => similarityPolicy({ threshold: Number.NaN })).toThrow(/never hit/);
   });
 });
@@ -208,18 +237,18 @@ describe('a similarity that cannot be computed is refused rather than scored', (
 // ---------------------------------------------------------------------------
 
 describe('the similarity policy decides the same way every run', () => {
-  it('falls back to key equality when either side has no embedding', () => {
+  it('falls back to key equality when either side has no embedding', async () => {
     const log = [req('a', 1, miss('A'), 'shared'), req('b', 2, hit('a'), 'shared')];
-    const report = verifyLive(log, similarityPolicy({ name: 'exact', threshold: 1 }));
+    const report = await verifyLive(log, similarityPolicy({ name: 'exact', threshold: 1 }));
     expect(report.hits).toBe(1);
   });
 
-  it('does not treat two different keys as the same question', () => {
+  it('does not treat two different keys as the same question', async () => {
     const log = [req('a', 1, miss('A'), 'one'), req('b', 2, miss('B'), 'two')];
-    expect(() => verifyLive(log, similarityPolicy({ name: 'exact', threshold: 1 }))).not.toThrow();
+    await expect(verifyLive(log, similarityPolicy({ name: 'exact', threshold: 1 }))).resolves.toBeDefined();
   });
 
-  it('serves the closest entry, not the first one over the threshold', () => {
+  it('serves the closest entry, not the first one over the threshold', async () => {
     const log = [
       req('a', 1, miss('A'), 'a', [1, 0]),
       req('b', 2, miss('B'), 'b', [0.9, 0.436]),
@@ -227,10 +256,10 @@ describe('the similarity policy decides the same way every run', () => {
     ];
     // c sits nearer b than a, and a was admitted first — a policy that
     // returned the first match would serve a and the check would fail.
-    expect(() => verifyLive(log, similarityPolicy({ name: 'cosine', threshold: 0.9 }))).not.toThrow();
+    await expect(verifyLive(log, similarityPolicy({ name: 'cosine', threshold: 0.9 }))).resolves.toBeDefined();
   });
 
-  it('breaks a tie towards the newer entry, deterministically', () => {
+  it('breaks a tie towards the newer entry, deterministically', async () => {
     // A real tie needs two DISTINCT entries that both score 1. Exact
     // matching cannot produce one: an identical key would have hit rather
     // than admitted, so there would only ever be a single entry to tie
@@ -248,10 +277,10 @@ describe('the similarity policy decides the same way every run', () => {
     // Without a stated tie-break the answer depends on array order, which
     // eviction reorders — so the same log would verify one day and not the
     // next. The later admission wins, which is `b`.
-    expect(() => verifyLive(log, bothMatch)).not.toThrow();
+    await expect(verifyLive(log, bothMatch)).resolves.toBeDefined();
   });
 
-  it('respects an admission filter that declines some live responses', () => {
+  it('respects an admission filter that declines some live responses', async () => {
     const log = [
       req('a', 1, miss('ERROR: upstream', false), 'same'),
       req('b', 2, miss('B'), 'same'),
@@ -261,12 +290,12 @@ describe('the similarity policy decides the same way every run', () => {
       threshold: 1,
       admit: (_request, response) => !response.startsWith('ERROR'),
     });
-    const report = verifyLive(log, filtered);
+    const report = await verifyLive(log, filtered);
     expect(report.admissions).toBe(1);
     expect(report.hits).toBe(0);
   });
 
-  it('refuses a ttl that is not a whole number of ticks', () => {
+  it('refuses a ttl that is not a whole number of ticks', async () => {
     expect(() => similarityPolicy({ threshold: 1, ttl: 0 })).toThrow(/at least one tick/);
   });
 });
@@ -282,25 +311,25 @@ describe('expiry and capacity are simulated, not assumed away', () => {
     req('b3', 5, miss('B3'), 'k'),
   ];
 
-  it('keeps an entry visible on the last tick before it expires', () => {
+  it('keeps an entry visible on the last tick before it expires', async () => {
     // Admitted at 1 with a ttl of 4: visible at 4, gone at 5. Getting the
     // boundary wrong by one shifts every later decision in a long log.
-    expect(() => verifyLive(ttlLog(), similarityPolicy({ name: 'ttl4', threshold: 1, ttl: 4 }))).not.toThrow();
+    await expect(verifyLive(ttlLog(), similarityPolicy({ name: 'ttl4', threshold: 1, ttl: 4 }))).resolves.toBeDefined();
   });
 
-  it('catches a ttl that is one tick too long', () => {
-    const error = catchReplayError(() =>
-      verifyLive(ttlLog(), similarityPolicy({ name: 'ttl5', threshold: 1, ttl: 5 })),
+  it('catches a ttl that is one tick too long', async () => {
+    const error = await catchReplayError(async () =>
+      await verifyLive(ttlLog(), similarityPolicy({ name: 'ttl5', threshold: 1, ttl: 5 })),
     );
     expect(error.code).toBe('policyMismatch');
     expect(error.requestId).toBe('b3');
   });
 
-  it('refuses to score a candidate whose shorter ttl turns a logged hit into a miss', () => {
+  it('refuses to score a candidate whose shorter ttl turns a logged hit into a miss', async () => {
     // The shorter ttl means the entry is gone when b2 arrives, so a live
     // call would have happened and the log holds no body for it.
-    const error = catchReplayError(() =>
-      replay({
+    const error = await catchReplayError(async () =>
+      await replay({
         log: ttlLog(),
         live: similarityPolicy({ name: 'ttl4', threshold: 1, ttl: 4 }),
         candidate: similarityPolicy({ name: 'ttl2', threshold: 1, ttl: 2 }),
@@ -310,8 +339,8 @@ describe('expiry and capacity are simulated, not assumed away', () => {
     expect(error.requestId).toBe('b2');
   });
 
-  it('scores a longer ttl, which only ever turns misses into hits', () => {
-    const result = replay({
+  it('scores a longer ttl, which only ever turns misses into hits', async () => {
+    const result = await replay({
       log: ttlLog(),
       live: similarityPolicy({ name: 'ttl4', threshold: 1, ttl: 4 }),
       candidate: similarityPolicy({ name: 'ttl99', threshold: 1, ttl: 99 }),
@@ -320,14 +349,14 @@ describe('expiry and capacity are simulated, not assumed away', () => {
     expect(result.candidate.hitRate).toBeCloseTo(2 / 3, 12);
   });
 
-  it('evicts the oldest admission when capacity is reached', () => {
+  it('evicts the oldest admission when capacity is reached', async () => {
     const log = [
       req('c1', 1, miss('C1'), 'one'),
       req('c2', 2, miss('C2'), 'two'),
       req('c3', 3, miss('C3'), 'three'),
       req('c4', 4, miss('C4'), 'one'),
     ];
-    const report = verifyLive(
+    const report = await verifyLive(
       log,
       similarityPolicy({ name: 'cap2', threshold: 1, capacity: 2, evict: 'insertion' }),
     );
@@ -337,7 +366,7 @@ describe('expiry and capacity are simulated, not assumed away', () => {
     expect(report.finalCacheSize).toBe(2);
   });
 
-  it('lets a hit refresh recency, so a different entry is the one evicted', () => {
+  it('lets a hit refresh recency, so a different entry is the one evicted', async () => {
     const log = [
       req('d1', 1, miss('D1'), 'one'),
       req('d2', 2, miss('D2'), 'two'),
@@ -349,7 +378,7 @@ describe('expiry and capacity are simulated, not assumed away', () => {
     // so d4 evicts 'two' and d5 misses on it. Put the hit before 'two' is
     // admitted and the refreshed entry is still the older of the pair —
     // LRU takes it instead, and the test proves the opposite of its name.
-    const report = verifyLive(
+    const report = await verifyLive(
       log,
       similarityPolicy({
         name: 'lru2',
@@ -362,7 +391,7 @@ describe('expiry and capacity are simulated, not assumed away', () => {
     expect(report.decisions.map((decision) => decision.cacheSize)).toEqual([0, 1, 2, 2, 2]);
   });
 
-  it('reports the mismatch when the eviction order is the wrong one', () => {
+  it('reports the mismatch when the eviction order is the wrong one', async () => {
     const log = [
       req('d1', 1, miss('D1'), 'one'),
       req('d2', 2, miss('D2'), 'two'),
@@ -374,14 +403,14 @@ describe('expiry and capacity are simulated, not assumed away', () => {
     // d4 takes 'two' and 'one' answers d5. Under insertion order 'one' is
     // still the oldest ADMISSION and goes first, and d5 cannot be a hit —
     // which is the whole difference the log is here to expose.
-    expect(() =>
+    await expect(
       verifyLive(
         log,
         similarityPolicy({ name: 'lru2', threshold: 1, capacity: 2, evict: 'leastRecentlyUsed' }),
       ),
-    ).not.toThrow();
-    const error = catchReplayError(() =>
-      verifyLive(
+    ).resolves.toBeDefined();
+    const error = await catchReplayError(async () =>
+      await verifyLive(
         log,
         similarityPolicy({ name: 'fifo2', threshold: 1, capacity: 2, evict: 'insertion' }),
       ),
@@ -391,9 +420,9 @@ describe('expiry and capacity are simulated, not assumed away', () => {
   });
 });
 
-function catchReplayError(run: () => unknown): ReplayError {
+async function catchReplayError(run: () => unknown): Promise<ReplayError> {
   try {
-    run();
+    await run();
   } catch (error) {
     if (error instanceof ReplayError) return error;
     throw error;
