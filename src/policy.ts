@@ -169,6 +169,21 @@ export function guardPolicy(policy: Policy): Policy {
           request.id,
         );
       }
+      // A Promise is an object, so an `async admit` passes the check
+      // above, arrives with an undefined ttl, and is read as an immediate
+      // unexpiring admission — even when it eventually resolves to null.
+      // The candidate cache is then built from admissions the policy
+      // never made, and the hit rate is a measurement of nothing.
+      if (typeof (decision as { then?: unknown }).then === 'function') {
+        throw new ReplayError(
+          `Policy ${JSON.stringify(policy.name)} returned a thenable from admit for request ` +
+            `${request.id}. Admission is synchronous: the replay has to know what entered the ` +
+            'cache before it can decide the next request, and an object with a `then` reads as ' +
+            'an immediate admission with no expiry whatever it later resolves to.',
+          'badPolicy',
+          request.id,
+        );
+      }
       const ttl = decision.ttl;
       if (ttl !== undefined && (!Number.isSafeInteger(ttl) || ttl < 1)) {
         throw new ReplayError(

@@ -99,6 +99,14 @@ describe('what a policy returns is checked before the replay acts on it', () => 
     );
   });
 
+  it('refuses an async admit, because a Promise is an object', async () => {
+    // It passes the object check, arrives with an undefined ttl, and is
+    // read as an immediate unexpiring admission whatever it resolves to.
+    const log = [req('a', 1, miss('A'))];
+    const asyncAdmit = stub({ admit: (async () => null) as unknown as () => null });
+    expect(() => naiveReplay({ log, candidate: asyncAdmit })).toThrow(/thenable from admit/);
+  });
+
   it('refuses an admit callback that forgets to return', async () => {
     const log = [req('a', 1, miss('A'))];
     const policy = similarityPolicy({

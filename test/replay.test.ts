@@ -8,6 +8,7 @@ import {
   ReplayError,
   type CacheEntry,
   type LoggedRequest,
+  type ReplayResponses,
   type ObservedOutcome,
   type Policy,
   type ReplayRequest,
@@ -528,6 +529,94 @@ describe('a replay refuses to score what it cannot determine without a live call
     const second = await run();
     expect(calls).toBe(paid);
     expect(second.candidate.hitRate).toBe(first.candidate.hitRate);
+  });
+
+  it('does not hand one experiment’s response to another', async () => {
+    // Request ids are unique within one log and nowhere else. A memo
+    // shared across tenants, models, or a changed log would otherwise
+    // supply the old body for a colliding id — silently, in the one place
+    // the caller is trusting to save money.
+    const responses: ReplayResponses = new Map();
+    const bodies: string[] = [];
+    const run = (experiment: string, body: string) =>
+      replay({
+        log: productionLog(),
+        live: live(),
+        candidate: stricter(),
+        responses,
+        experiment,
+        resolve: async () => {
+          bodies.push(body);
+          return body;
+        },
+      });
+    await run('tenant-a', 'A');
+    await run('tenant-b', 'B');
+    expect(bodies).toContain('A');
+    expect(bodies).toContain('B');
+  });
+
+  it('defaults the namespace to the log, so two logs never share entries', async () => {
+    const responses: ReplayResponses = new Map();
+    let calls = 0;
+    const run = (log: LoggedRequest[]) =>
+      replay({
+        log,
+        live: live(),
+        candidate: stricter(),
+        responses,
+        resolve: async () => {
+          calls += 1;
+          return 'shadow';
+        },
+      });
+    await run(productionLog());
+    const first = calls;
+    await run(productionLog());
+    expect(calls).toBe(first); // same log, memo reused
+    const changed = [...productionLog(), req('q6', 99, miss('F'), 'six')];
+    await run(changed);
+    expect(calls).toBeGreaterThan(first); // different log, nothing reused
+  });
+
+  it('coalesces two concurrent replays onto one paid call', async () => {
+    // Two runs each making their own call would build different caches
+    // from nondeterministic bodies and report different numbers for the
+    // same experiment.
+    const responses: ReplayResponses = new Map();
+    let calls = 0;
+    const run = () =>
+      replay({
+        log: productionLog(),
+        live: live(),
+        candidate: stricter(),
+        responses,
+        experiment: 'shared',
+        resolve: async () => {
+          calls += 1;
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return `body-${calls}`;
+        },
+      });
+    const [left, right] = await Promise.all([run(), run()]);
+    expect(left.candidate.hitRate).toBe(right.candidate.hitRate);
+    expect(calls).toBeLessThan(4);
+  });
+
+  it('does not remember a call that failed', async () => {
+    const responses: ReplayResponses = new Map();
+    await expect(
+      replay({
+        log: productionLog(),
+        live: live(),
+        candidate: stricter(),
+        responses,
+        resolve: async () => {
+          throw new Error('429');
+        },
+      }),
+    ).rejects.toThrow(/429/);
+    expect(responses.size).toBe(0);
   });
 
   it('rejects a responses option that is not a Map', async () => {

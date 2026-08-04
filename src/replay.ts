@@ -138,8 +138,31 @@ export interface ReplayOptions {
    * different bodies builds a different cache and reports a different
    * number for the same experiment.
    */
-  readonly responses?: Map<string, string>;
+  readonly responses?: ReplayResponses;
+  /**
+   * Names this experiment, and namespaces `responses` with it.
+   *
+   * Request ids are unique within one log and nowhere else. A memo shared
+   * across tenants, models, or a changed log would otherwise hand the new
+   * candidate the old experiment's body for a colliding id — silently,
+   * and in the one place the caller is trusting to save money.
+   *
+   * Defaults to a fingerprint of the log itself, so two different logs
+   * never share entries even when the caller names neither.
+   */
+  readonly experiment?: string;
 }
+
+/**
+ * Shadow responses already paid for.
+ *
+ * Values may be in-flight promises: a replay stores its promise BEFORE
+ * awaiting it, so two runs sharing a map coalesce onto one paid call
+ * rather than each making their own and building different caches from
+ * nondeterministic bodies. A rejected call is removed, so a retry is a
+ * retry rather than a permanently poisoned entry.
+ */
+export type ReplayResponses = Map<string, string | Promise<string>>;
 
 export interface ReplayResult {
   /** The live policy replayed against its own log. Its hit rate is the baseline. */
@@ -319,6 +342,30 @@ function snapshotLog(log: readonly LoggedRequest[]): readonly LoggedRequest[] {
   );
 }
 
+/**
+ * The namespace a memo entry is stored under.
+ *
+ * A caller who names the experiment gets that name. A caller who does not
+ * gets a fingerprint of the log, which is the same across a retry of the
+ * same run and different across every other one — so the default is safe
+ * rather than merely convenient.
+ */
+function experimentOf(named: string | undefined, log: readonly LoggedRequest[]): string {
+  if (named !== undefined) return named;
+  // FNV-1a over the identity fields. Not a security hash; a collision here
+  // costs a wasted shadow call, not a wrong answer, because the id is
+  // still part of the key.
+  let hash = 0x811c9dc5;
+  for (const logged of log) {
+    const line = `${logged.id}\u0001${logged.key}\u0001${logged.at}\u0001${logged.observed.outcome}`;
+    for (let index = 0; index < line.length; index += 1) {
+      hash ^= line.charCodeAt(index);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+  }
+  return `log:${hash.toString(16)}:${log.length}`;
+}
+
 interface Hooks {
   /** Runs as soon as the outcome is known, before any response is needed. */
   readonly onOutcome?: (
@@ -343,7 +390,8 @@ async function walkCounterfactual(
   policy: Policy,
   resolve: ResponseResolver | undefined,
   hooks: Hooks = {},
-  responses?: Map<string, string>,
+  responses?: ReplayResponses,
+  namespace?: string,
 ): Promise<ReplayReport> {
   let entries: CacheEntry[] = [];
   const decisions: Decision[] = [];
@@ -364,7 +412,7 @@ async function walkCounterfactual(
     if (servedBy !== null) {
       entries = touch(entries, servedBy, request.at);
     } else {
-      const response = await liveResponse(logged, request, resolve, responses);
+      const response = await liveResponse(logged, request, resolve, responses, namespace);
       const decision = policy.admit(request, response);
       if (decision !== null) {
         entries = admitInto(entries, makeEntry(request, response, decision.ttl), policy);
@@ -393,27 +441,47 @@ async function liveResponse(
   logged: LoggedRequest,
   request: ReplayRequest,
   resolve: ResponseResolver | undefined,
-  responses: Map<string, string> | undefined,
+  responses: ReplayResponses | undefined,
+  namespace: string | undefined,
 ): Promise<string> {
   if (logged.observed.outcome === 'miss') return logged.observed.response;
 
-  const remembered = responses?.get(logged.id);
+  const memoKey = `${namespace ?? ''}\u0000${logged.id}`;
+  const remembered = responses?.get(memoKey);
   if (typeof remembered === 'string') return remembered;
+  // Someone else is already paying for this one. Awaiting their call is
+  // both cheaper and the only way both runs see the same body.
+  if (remembered !== undefined) return remembered;
 
   if (resolve !== undefined) {
-    const supplied = await resolve(request);
-    if (typeof supplied === 'string') {
-      responses?.set(logged.id, supplied);
-      return supplied;
-    }
-    if (supplied !== undefined) {
-      throw new ReplayError(
-        `The resolver returned ${typeof supplied} for request ${logged.id}; it has to return the ` +
-          'response body as a string, or undefined to say it cannot supply one.',
-        'badArgs',
-        logged.id,
+    const pending = (async () => {
+      const supplied = await resolve(request);
+      if (typeof supplied === 'string') return supplied;
+      if (supplied !== undefined) {
+        throw new ReplayError(
+          `The resolver returned ${typeof supplied} for request ${logged.id}; it has to return ` +
+            'the response body as a string, or undefined to say it cannot supply one.',
+          'badArgs',
+          logged.id,
+        );
+      }
+      return undefined;
+    })();
+    if (responses !== undefined) {
+      responses.set(memoKey, pending as Promise<string>);
+      pending.then(
+        (value) => {
+          if (typeof value === 'string') responses.set(memoKey, value);
+          else responses.delete(memoKey);
+        },
+        () => {
+          // A failed call is not a remembered one.
+          responses.delete(memoKey);
+        },
       );
     }
+    const supplied = await pending;
+    if (typeof supplied === 'string') return supplied;
   }
 
   throw new ReplayError(
@@ -485,7 +553,20 @@ export function naiveReplay(options: { log: readonly LoggedRequest[]; candidate:
  * changed with a deploy halfway through the window: all of them produce a
  * plausible candidate number and all of them are caught here.
  */
-export async function verifyLive(log: readonly LoggedRequest[], live: Policy): Promise<ReplayReport> {
+export async function verifyLive(
+  log: readonly LoggedRequest[],
+  live: Policy,
+): Promise<ReplayReport> {
+  // Snapshot at the public entry, for the same reason `replay` does: an
+  // observed miss is an await boundary, and a producer writing to the
+  // array during one would have this verify a log it never validated.
+  return verifySnapshot(snapshotLog(log), live);
+}
+
+async function verifySnapshot(
+  log: readonly LoggedRequest[],
+  live: Policy,
+): Promise<ReplayReport> {
   validateLog(log);
   const policy = guardPolicy(live);
 
@@ -558,6 +639,13 @@ export async function replay(options: ReplayOptions): Promise<ReplayResult> {
     );
   }
 
+  if (options.experiment !== undefined && typeof options.experiment !== 'string') {
+    throw new ReplayError(
+      `The experiment option has to be a string naming this run, and got ` +
+        `${typeof options.experiment}.`,
+      'badArgs',
+    );
+  }
   if (options.responses !== undefined && !(options.responses instanceof Map)) {
     throw new ReplayError(
       `The responses option has to be a Map of request id to response body, and got ` +
@@ -576,7 +664,8 @@ export async function replay(options: ReplayOptions): Promise<ReplayResult> {
   // replay of one log.
   const log = snapshotLog(options.log);
 
-  const liveReport = await verifyLive(log, options.live);
+  const namespace = experimentOf(options.experiment, log);
+  const liveReport = await verifySnapshot(log, options.live);
   const candidate = guardPolicy(options.candidate);
   const candidateReport = await walkCounterfactual(
     log,
@@ -584,6 +673,7 @@ export async function replay(options: ReplayOptions): Promise<ReplayResult> {
     options.resolve,
     {},
     options.responses,
+    namespace,
   );
   return Object.freeze({ live: liveReport, candidate: candidateReport });
 }
