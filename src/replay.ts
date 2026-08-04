@@ -190,9 +190,14 @@ function prune(entries: readonly CacheEntry[], now: number): CacheEntry[] {
  * policy stay frozen and a policy holding a reference from an earlier
  * lookup cannot watch the cache change under it.
  */
-function touch(entries: readonly CacheEntry[], id: string, now: number): CacheEntry[] {
+function touch(
+  entries: readonly CacheEntry[],
+  id: string,
+  now: number,
+  recency: number,
+): CacheEntry[] {
   return entries.map((entry) =>
-    entry.id === id ? Object.freeze({ ...entry, lastUsedAt: now }) : entry,
+    entry.id === id ? Object.freeze({ ...entry, lastUsedAt: now, usedAt: recency }) : entry,
   );
 }
 
@@ -205,9 +210,14 @@ function chooseVictim(entries: readonly CacheEntry[], order: EvictionOrder): Cac
   // two entries admitted on the same tick would otherwise tie, and the
   // tie-break would decide which one survives.
   if (order === 'insertion') return first;
+  // `usedAt`, not `lastUsedAt`. The log clock is a logical tick and a real
+  // cache serves many requests inside one: two entries touched at tick 5
+  // tie, the tie-break keeps whichever the array happened to hold first,
+  // and a genuine LRU evicts the other one. The replay then rejects a
+  // correct live log, or simulates a candidate that never existed.
   let victim = first;
   for (const entry of entries) {
-    if (entry.lastUsedAt < victim.lastUsedAt) victim = entry;
+    if (entry.usedAt < victim.usedAt) victim = entry;
   }
   return victim;
 }
@@ -227,7 +237,12 @@ function admitInto(
   return next;
 }
 
-function makeEntry(request: ReplayRequest, response: string, ttl: number | undefined): CacheEntry {
+function makeEntry(
+  request: ReplayRequest,
+  response: string,
+  ttl: number | undefined,
+  recency: number,
+): CacheEntry {
   const entry: CacheEntry = {
     id: request.id,
     key: request.key,
@@ -236,6 +251,7 @@ function makeEntry(request: ReplayRequest, response: string, ttl: number | undef
     admittedAt: request.at,
     expiresAt: ttl === undefined ? null : request.at + ttl,
     lastUsedAt: request.at,
+    usedAt: recency,
   };
   return Object.freeze(entry);
 }
@@ -395,8 +411,10 @@ async function walkCounterfactual(
 ): Promise<ReplayReport> {
   let entries: CacheEntry[] = [];
   const decisions: Decision[] = [];
+  let recency = 0;
 
   for (const logged of log) {
+    recency += 1;
     const request = toReplayRequest(logged);
     entries = prune(entries, request.at);
     const visible = entries.length;
@@ -410,12 +428,12 @@ async function walkCounterfactual(
 
     let admitted = false;
     if (servedBy !== null) {
-      entries = touch(entries, servedBy, request.at);
+      entries = touch(entries, servedBy, request.at, recency);
     } else {
       const response = await liveResponse(logged, request, resolve, responses, namespace);
       const decision = policy.admit(request, response);
       if (decision !== null) {
-        entries = admitInto(entries, makeEntry(request, response, decision.ttl), policy);
+        entries = admitInto(entries, makeEntry(request, response, decision.ttl, recency), policy);
         admitted = true;
       }
     }
@@ -446,11 +464,15 @@ async function liveResponse(
 ): Promise<string> {
   if (logged.observed.outcome === 'miss') return logged.observed.response;
 
-  const memoKey = `${namespace ?? ''}\u0000${logged.id}`;
+  const memoKey = memoKeyFor(namespace, logged.id);
   const remembered = responses?.get(memoKey);
   if (typeof remembered === 'string') return remembered;
   // Someone else is already paying for this one. Awaiting their call is
-  // both cheaper and the only way both runs see the same body.
+  // both cheaper and the only way both runs see the same body — and it is
+  // safe to return directly BECAUSE the stored promise can only ever
+  // resolve to a validated string. A promise that resolves to undefined
+  // would let this run report a score for a response nobody has, which is
+  // the one thing the refusal below exists to prevent.
   if (remembered !== undefined) return remembered;
 
   if (resolve !== undefined) {
@@ -465,34 +487,54 @@ async function liveResponse(
           logged.id,
         );
       }
-      return undefined;
+      // The refusal, raised INSIDE the promise, so a concurrent replay
+      // awaiting the same call is refused too rather than reading the
+      // absence of a response as a response.
+      throw undeterminable(logged.id);
     })();
     if (responses !== undefined) {
-      responses.set(memoKey, pending as Promise<string>);
+      responses.set(memoKey, pending);
       pending.then(
         (value) => {
-          if (typeof value === 'string') responses.set(memoKey, value);
-          else responses.delete(memoKey);
+          responses.set(memoKey, value);
         },
         () => {
-          // A failed call is not a remembered one.
+          // A failed call, or a declined one, is not a remembered one.
           responses.delete(memoKey);
         },
       );
     }
-    const supplied = await pending;
-    if (typeof supplied === 'string') return supplied;
+    return pending;
   }
 
-  throw new ReplayError(
-    `Request ${logged.id} was served from cache in production, so no live call was made and the ` +
+  throw undeterminable(logged.id);
+}
+
+/**
+ * An unambiguous memo key.
+ *
+ * Concatenating with a separator is not enough: nothing forbids that
+ * separator inside an experiment name or a request id, so experiment `a`
+ * with request `b\u0000c` would land on the same key as experiment
+ * `a\u0000b` with request `c` — one tenant’s paid response handed to
+ * another, silently, and every cache decision after it corrupted. The
+ * length prefix makes the split unique.
+ */
+function memoKeyFor(namespace: string | undefined, id: string): string {
+  const experiment = namespace ?? '';
+  return `${experiment.length}:${experiment}:${id}`;
+}
+
+function undeterminable(id: string): ReplayError {
+  return new ReplayError(
+    `Request ${id} was served from cache in production, so no live call was made and the ` +
       'log holds no response for it. The candidate policy misses it, which means a live call ' +
       'WOULD have happened, and what that call returned decides what enters the cache and ' +
       'therefore every decision after this point. Supply the body through the resolve option — ' +
       'that is what shadow mode is for — or replay only the prefix of the log before this ' +
       'request. Scoring it either way would be a guess reported as a measurement.',
     'undeterminable',
-    logged.id,
+    id,
   );
 }
 
@@ -515,15 +557,17 @@ export function naiveReplay(options: { log: readonly LoggedRequest[]; candidate:
 
   let entries: CacheEntry[] = [];
   const decisions: Decision[] = [];
+  let recency = 0;
 
   for (const logged of options.log) {
+    recency += 1;
     const request = toReplayRequest(logged);
     entries = prune(entries, request.at);
     const visible = entries.length;
 
     const servedBy = policy.lookup(request, entries);
     const outcome: 'hit' | 'miss' = servedBy === null ? 'miss' : 'hit';
-    if (servedBy !== null) entries = touch(entries, servedBy, request.at);
+    if (servedBy !== null) entries = touch(entries, servedBy, request.at, recency);
 
     // The line that makes it wrong: admission is read off the log rather
     // than taken from the decision above. A request the candidate just
@@ -532,7 +576,11 @@ export function naiveReplay(options: { log: readonly LoggedRequest[]; candidate:
     if (logged.observed.outcome === 'miss' && logged.observed.admitted) {
       const decision = policy.admit(request, logged.observed.response);
       if (decision !== null) {
-        entries = admitInto(entries, makeEntry(request, logged.observed.response, decision.ttl), policy);
+        entries = admitInto(
+          entries,
+          makeEntry(request, logged.observed.response, decision.ttl, recency),
+          policy,
+        );
         admitted = true;
       }
     }

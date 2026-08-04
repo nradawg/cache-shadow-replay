@@ -109,6 +109,16 @@ export interface CacheEntry {
   readonly expiresAt: number | null;
   /** Clock value of the last request this entry served, or its admission. */
   readonly lastUsedAt: number;
+  /**
+   * Replay position of that last use — a strictly increasing counter, not
+   * a clock value.
+   *
+   * The log clock is a logical tick and a real cache serves many requests
+   * inside one, so recency ordering cannot come from it: two entries
+   * touched at the same tick tie, and a tie decided by array position is
+   * not least-recently-used.
+   */
+  readonly usedAt: number;
 }
 
 export function toReplayRequest(logged: LoggedRequest): ReplayRequest {

@@ -603,6 +603,60 @@ describe('a replay refuses to score what it cannot determine without a live call
     expect(calls).toBeLessThan(4);
   });
 
+  it('refuses both of two concurrent replays when the resolver declines', async () => {
+    // The stored promise must never resolve to "no response". A second
+    // replay awaiting it would otherwise read the absence of a body as a
+    // body and report a complete score for a request nobody answered.
+    const responses: ReplayResponses = new Map();
+    const run = () =>
+      replay({
+        log: productionLog(),
+        live: live(),
+        candidate: stricter(),
+        responses,
+        experiment: 'shared',
+        resolve: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return undefined;
+        },
+      });
+    const results = await Promise.allSettled([run(), run()]);
+    for (const result of results) {
+      expect(result.status).toBe('rejected');
+      expect((result as PromiseRejectedResult).reason).toBeInstanceOf(ReplayError);
+      expect(((result as PromiseRejectedResult).reason as ReplayError).code).toBe('undeterminable');
+    }
+    expect(responses.size).toBe(0);
+  });
+
+  it('cannot confuse two memo keys that share a separator', async () => {
+    // experiment "a" with request "b\u0000c" must not land where
+    // experiment "a\u0000b" with request "c" lands.
+    const responses: ReplayResponses = new Map();
+    const bodies: string[] = [];
+    const logFor = (id: string): LoggedRequest[] => [
+      req('seed', 1, miss('S'), 'seed'),
+      req(id, 2, { outcome: 'hit', servedBy: 'seed' }, 'seed'),
+    ];
+    const run = async (experiment: string, id: string, body: string) => {
+      const result = await replay({
+        log: logFor(id),
+        live: similarityPolicy({ name: 'exact', threshold: 1 }),
+        candidate: similarityPolicy({ name: 'never', threshold: 2 }),
+        responses,
+        experiment,
+        resolve: async () => {
+          bodies.push(body);
+          return body;
+        },
+      });
+      return result.candidate.decisions;
+    };
+    await run('a', 'b\u0000c', 'FIRST');
+    await run('a\u0000b', 'c', 'SECOND');
+    expect(bodies).toEqual(['FIRST', 'SECOND']);
+  });
+
   it('does not remember a call that failed', async () => {
     const responses: ReplayResponses = new Map();
     await expect(

@@ -99,6 +99,29 @@ describe('what a policy returns is checked before the replay acts on it', () => 
     );
   });
 
+  it('evicts by replay order, not by a clock two requests can share', async () => {
+    // Both entries are touched at tick 3. A real LRU evicts the one
+    // touched FIRST; a tie decided by array position evicts whichever the
+    // array happened to hold first, which is the other one.
+    const log = [
+      req('a', 1, miss('A'), 'one'),
+      req('b', 2, miss('B'), 'two'),
+      req('c', 3, { outcome: 'hit', servedBy: 'b' }, 'two'),
+      req('d', 3, { outcome: 'hit', servedBy: 'a' }, 'one'),
+      req('e', 4, miss('E'), 'three'),
+      req('f', 5, { outcome: 'hit', servedBy: 'a' }, 'one'),
+    ];
+    // Capacity 2: admitting 'e' at tick 4 evicts the least recently used,
+    // which is 'b' (touched at position 3) and not 'a' (position 4) —
+    // even though both were last used at clock 3.
+    await expect(
+      verifyLive(
+        log,
+        similarityPolicy({ name: 'lru', threshold: 1, capacity: 2, evict: 'leastRecentlyUsed' }),
+      ),
+    ).resolves.toBeDefined();
+  });
+
   it('refuses an async admit, because a Promise is an object', async () => {
     // It passes the object check, arrives with an undefined ttl, and is
     // read as an immediate unexpiring admission whatever it resolves to.
