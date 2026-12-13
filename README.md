@@ -79,6 +79,24 @@ The log clock is a logical tick, and a real cache serves many requests inside on
 
 Both passes iterate the log across `await` boundaries. A producer appending while a shadow call is pending would have the candidate pass score a different request set than the live pass verified — two reports that disagree about how many requests there were, presented as one replay of one log. So `replay` and `verifyLive` deep-copy and freeze the log before validating it, and the values checked are the values used.
 
+## Feeding it real provider logs
+
+`fromProviderRecords` builds the log from what an agent setup already has: one record per request, holding the provider request body and, on a miss, the provider response body.
+
+```ts
+import { readFileSync } from 'node:fs';
+import { fromProviderRecords, parseJsonl, type ProviderRecord } from 'cache-shadow-replay';
+
+// each line: { "request": {...}, "response": {...} }  or  { "request": {...}, "servedBy": "r0" }
+const records = parseJsonl(readFileSync('calls.jsonl', 'utf8')) as ProviderRecord[];
+const log = fromProviderRecords(records, { ignoreRequestFields: ['stream', 'metadata'] });
+```
+
+- The key is the canonical JSON of the request body (object keys sorted), minus the top-level fields you name. Nothing is ignored by default.
+- A record with `servedBy` is a hit of *your* cache. Anything else is a miss, and its response text is read from an Anthropic Messages, OpenAI Chat Completions or OpenAI Responses body, or a plain string. A miss with no readable text (tool calls only, another provider) is refused; pass `responseText` to handle it.
+- `id` defaults to `r<index>`, `at` to the record's position, `admitted` to `true`. If your cache does not admit every miss, say so per record; the live verification will catch a wrong default.
+- The response shapes were written from memory of the public APIs, not checked against current documentation. Provider-side prompt caching (the `usage` cache token counts) is a different cache and is not read.
+
 ## Known limitations
 
 **No checkpointing beyond the response memo.** A failed run replays the policy decisions from the start; only the paid calls are skipped. Policy evaluation is cheap and deterministic, so this is the part worth not rebuilding.
@@ -111,7 +129,7 @@ Five rounds, thirteen findings:
 
 ```bash
 npm install
-npm test   # 91 tests: counterfactual admission, refusals, live verification, memo isolation, eviction order
+npm test   # 107 tests: counterfactual admission, refusals, live verification, memo isolation, eviction order, provider adapters
 ```
 
 ## License

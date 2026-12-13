@@ -44,3 +44,4 @@
 export * from './log.js';
 export * from './policy.js';
 export * from './replay.js';
+export * from './adapters.js';
